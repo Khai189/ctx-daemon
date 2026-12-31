@@ -18,6 +18,9 @@ import (
 // Claude Code stops passing hook text through in full at 10,000 characters.
 const maxHookText = 9000
 
+// How long opening a file may wait for the very first fetch of a repository.
+const hookFetchWait = 3 * time.Second
+
 // noOutput tells Claude Code that the hook has nothing to say.
 const noOutput = "{}"
 
@@ -74,7 +77,7 @@ func (d *Daemon) hookText(req api.Request, a api.HookArgs) (string, error) {
 			return "", err
 		}
 	}
-	f, err := d.gather(repo, req.Session, files, "", 0)
+	f, err := d.gather(repo, req.Session, files, "", hookFetchWait)
 	if err != nil {
 		return "", err
 	}

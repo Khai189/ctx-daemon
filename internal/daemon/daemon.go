@@ -2,6 +2,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,6 +92,11 @@ func (d *Daemon) Handle(req api.Request) (string, error) {
 		return "", err
 	}
 	switch req.Op {
+	case api.OpPrepare:
+		if incoming.HasRemote(context.Background(), repo) {
+			d.fetch.refresh(repo)
+		}
+		return "", nil
 	case api.ToolRecord:
 		return withArgs(req, func(a api.RecordArgs) (string, error) { return d.record(repo, a) })
 	case api.ToolContext:

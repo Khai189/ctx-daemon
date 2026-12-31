@@ -6,6 +6,8 @@ Shared, branch-aware memory for AI coding agents (Claude Code, Cursor, and other
 
 Status: early. macOS, Linux and Windows. Needs Git 2.38 or newer.
 
+In a [small benchmark](bench/README.md) of tasks where a teammate's unmerged decision matters, Claude followed that decision in 15 of 15 sessions with the plugin and 0 of 15 without. The sessions with the plugin took about twice as long.
+
 ## How it works
 
 ```text
@@ -92,7 +94,7 @@ The local index, socket and log are in the user cache directory (`~/Library/Cach
 - **Merged means merged by content.** Each branch is merged in memory, and only what that would change is reported. Squash, rebase and cherry-pick give commits new hashes, so hashes alone would keep reporting branches that have already landed. If the lines were edited again after landing, the branch's patches are looked up in the history instead.
 - **Branches are measured against the default branch**, so work merged by others is not blamed on every branch that contains it.
 - **Clean merges are reported too.** Two branches can merge without conflicts and still disagree; the decisions show that where Git cannot.
-- **Your refs are not touched.** Branches are fetched into `refs/ctx/`, at most every 5 minutes and only when a tool is used. Updating `refs/remotes` in the background would weaken `git push --force-with-lease`. These refs do appear in `git log --all`, and `git push --mirror` would push them.
+- **Your refs are not touched.** Branches are fetched into `refs/ctx/`, when a session starts and then at most every 5 minutes while tools are used. Updating `refs/remotes` in the background would weaken `git push --force-with-lease`. These refs do appear in `git log --all`, and `git push --mirror` would push them.
 
 Limits:
 
@@ -104,7 +106,7 @@ Limits:
 
 ## Roadmap
 
-1. Benchmark: do the decisions change what agents do?
+1. Benchmark outdated and irrelevant decisions, and larger repositories.
 2. Pull request check for open branches that make decisions about the same files.
 3. `ctx` command: `status`, `log`, `doctor`.
 4. Flag decisions whose files have been renamed, deleted or heavily changed.

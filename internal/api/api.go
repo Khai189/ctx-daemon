@@ -10,6 +10,9 @@ const (
 	ToolClaim   = "claim_file_intent"
 	// ToolHook is called by the Claude Code plugin's hooks, not by agents.
 	ToolHook = "claude_code_hook"
+	// OpPrepare is sent by the shim at startup, so that teammates' branches are
+	// already fetched when the first file is opened. It is not an MCP tool.
+	OpPrepare = "prepare"
 	// OpRelease is sent by the shim when its editor disconnects. It is not an MCP tool.
 	OpRelease = "release_session"
 )

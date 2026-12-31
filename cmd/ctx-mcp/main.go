@@ -48,6 +48,10 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go func() {
+		// Fails harmlessly outside a repository.
+		ipc.Call(api.Request{Op: api.OpPrepare, Session: s.session, Dir: s.dir})
+	}()
 	err := server.Run(ctx, &mcp.StdioTransport{})
 	if s.claimed.Load() {
 		if _, rerr := ipc.Call(api.Request{Op: api.OpRelease, Session: s.session}); rerr != nil {
