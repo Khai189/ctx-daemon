@@ -87,6 +87,13 @@ func TestEndToEnd(t *testing.T) {
 		t.Errorf("ListTools = %v, %v; want 4 tools", tools, err)
 	}
 
+	// The command line reaches the same daemon, from a relative directory.
+	show := exec.Command(filepath.Join(bin, "ctx"), "show", "x.go")
+	show.Dir, show.Env = repo, append(os.Environ(), "CTX_STATE_DIR="+state)
+	if out, err := show.CombinedOutput(); err != nil || strings.Count(string(out), "test-editor") != editors {
+		t.Errorf("ctx show: %v\n%s", err, out)
+	}
+
 	// Disconnecting releases claims.
 	for _, s := range sessions[1:] {
 		if err := s.Close(); err != nil {

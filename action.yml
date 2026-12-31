@@ -1,0 +1,21 @@
+name: Compare decisions between pull requests
+description: Comments when another open pull request has decisions about the same files, even if Git sees no conflict.
+inputs:
+  token:
+    description: Token that may read the repository and comment on pull requests.
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: ${{ github.action_path }}/go.mod
+        cache-dependency-path: ${{ github.action_path }}/go.sum
+    # Builds this action's own code. Code from the pull request is never run.
+    - shell: bash
+      env:
+        SOURCE: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        go build -C "$SOURCE" -o "$RUNNER_TEMP/ctx" ./cmd/ctx
+        "$RUNNER_TEMP/ctx" pr-check -comment

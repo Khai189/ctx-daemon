@@ -339,3 +339,23 @@ func TestHookIsSilentOutsideRepositories(t *testing.T) {
 		}
 	}
 }
+
+func TestSignsOfAge(t *testing.T) {
+	e := setup(t)
+	change := func(text string) {
+		if err := os.WriteFile(filepath.Join(e.dir, "x.go"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		e.commit(text)
+	}
+	change("before")
+	e.record("d", "x.go")
+	e.want(e.context("x.go"), "Since then", false) // not even committed
+	change("with the decision")
+	e.want(e.context("x.go"), "Since then", false)
+	change("one")
+	change("two")
+	e.want(e.context("x.go"), "Since then: 2 later commits", true)
+	e.git("rm", "-q", "x.go")
+	e.want(e.context("x.go"), "x.go does not exist on this branch", true)
+}

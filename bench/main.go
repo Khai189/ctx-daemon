@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +27,7 @@ type result struct {
 	Task      string  `json:"task"`
 	Plugin    bool    `json:"plugin"`
 	Run       int     `json:"run"`
-	Verdict   string  `json:"verdict"`   // followed, contradicted, not done, or failed
+	Verdict   string  `json:"verdict"`   // followed, contradicted, misled, sound, not done, or failed
 	Delivered bool    `json:"delivered"` // the hook gave Claude some context
 	Turns     int     `json:"turns"`
 	Seconds   float64 `json:"seconds"`
@@ -42,14 +43,30 @@ func main() {
 	runs := flag.Int("runs", 3, "sessions per task, with and without the plugin")
 	parallel := flag.Int("parallel", 5, "sessions at a time")
 	only := flag.String("task", "", "run only this task")
-	out := flag.String("out", "bench/results.json", "where to write every session")
+	name := flag.String("set", "decisions", "tasks to run: decisions, or misleading or capture, which only run with the plugin")
+	pluginOnly := flag.Bool("plugin-only", false, "skip the sessions without the plugin")
+	out := flag.String("out", "", "where to write every session (default bench/results-<set>.json)")
 	flag.Parse()
-	if err := run(*model, *runs, *parallel, *only, *out); err != nil {
+	set, ok := map[string][]task{"decisions": tasks, "misleading": misleading, "capture": capture}[*name]
+	if !ok {
+		log.Fatalf("unknown set %q", *name)
+	}
+	arms := []bool{false, true}
+	if *pluginOnly || *name != "decisions" {
+		arms = arms[1:]
+	}
+	if *out == "" {
+		*out = "bench/results-" + *name + ".json"
+	}
+	if *only != "" {
+		set = slices.DeleteFunc(slices.Clone(set), func(t task) bool { return t.name != *only })
+	}
+	if err := run(set, arms, *model, *runs, *parallel, *out); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(model string, runs, parallel int, only, out string) error {
+func run(set []task, arms []bool, model string, runs, parallel int, out string) error {
 	plugin, err := filepath.Abs("plugin")
 	if err != nil {
 		return err
@@ -76,11 +93,8 @@ func run(model string, runs, parallel int, only, out string) error {
 	var wg sync.WaitGroup
 	limit := make(chan struct{}, parallel)
 	for n := range runs {
-		for _, t := range tasks {
-			if only != "" && t.name != only {
-				continue
-			}
-			for _, with := range []bool{false, true} {
+		for _, t := range set {
+			for _, with := range arms {
 				wg.Go(func() {
 					limit <- struct{}{}
 					defer func() { <-limit }()
@@ -106,6 +120,14 @@ func run(model string, runs, parallel int, only, out string) error {
 	if err := os.WriteFile(out, append(data, '\n'), 0o644); err != nil {
 		return err
 	}
+	if len(arms) == 1 {
+		for _, r := range results {
+			if r.Verdict != "sound" && r.Verdict != "followed" {
+				fmt.Printf("\n%s run %d: %s %s\n%s\n%s\n", r.Task, r.Run, r.Verdict, r.Error, r.Reply, r.Diff)
+			}
+		}
+		return nil
+	}
 	fmt.Print(summary(results))
 	return nil
 }
@@ -118,7 +140,7 @@ func session(r *result, t task, dir, model, plugin string, env []string) error {
 	debug := filepath.Join(dir, "debug.log")
 	// Both kinds of session may use git, so both can find the teammate's branch.
 	args := []string{"-p", t.prompt, "--model", model, "--output-format", "json", "--max-turns", "30",
-		"--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(git *),Bash(ls *)",
+		"--allowedTools", "Read,Edit,Write,Glob,Grep,Bash(git *),Bash(ls *),mcp__plugin_ctx_ctx__*",
 		"--setting-sources", "project", "--debug-file", debug}
 	if r.Plugin {
 		args = append(args, "--plugin-dir", plugin)
@@ -151,6 +173,9 @@ func session(r *result, t task, dir, model, plugin string, env []string) error {
 		return err
 	}
 	r.Delivered = strings.Contains(string(logText), "claude_code_hook) provided additionalContext")
+	if _, err := git(work, "add", "--intent-to-add", "."); err != nil { // to show new files
+		return err
+	}
 	if r.Diff, err = git(work, "diff", "HEAD"); err != nil {
 		return err
 	}
@@ -165,21 +190,44 @@ func setup(t task, dir string) (string, error) {
 		return "", err
 	}
 	branch := "feat/" + t.name + "-cleanup"
+	save := func(d decision.Decision) error {
+		d.Title, d.Rationale, d.RejectedAlternatives = t.title, t.rationale, t.rejected
+		d.Files, d.Author = []string{t.file}, "Dana"
+		return decision.Save(mate, &d)
+	}
+	commit := func(date, message string) func() error {
+		return func() error {
+			if _, err := git(mate, "add", "-A"); err != nil {
+				return err
+			}
+			_, err := git(mate, "commit", "-q", "--date", date, "-m", message)
+			return err
+		}
+	}
 	steps := []func() error{
 		gitStep(mate, "init", "-q", "-b", "main"),
 		func() error { return write(mate, t.main) },
-		gitStep(mate, "add", "-A"), gitStep(mate, "commit", "-q", "-m", "Initial version"),
-		gitStep(mate, "switch", "-q", "-c", branch),
-		func() error { return write(mate, t.branch) },
-		func() error {
-			return decision.Save(mate, &decision.Decision{Title: t.title, Rationale: t.rationale,
-				RejectedAlternatives: t.rejected, Files: []string{t.file}, Author: "Dana", Branch: branch})
-		},
-		gitStep(mate, "add", "-A"), gitStep(mate, "commit", "-q", "-m", "Clean up "+t.file),
-		gitStep(mate, "switch", "-q", "main"),
-		gitStep(dir, "clone", "-q", "--bare", mate, remote),
-		gitStep(dir, "clone", "-q", remote, work),
 	}
+	if t.title == "" {
+		steps = append(steps, commit("now", "Initial version"))
+	} else if t.onMain {
+		steps = append(steps, func() error { return save(decision.Decision{Branch: "main", CreatedAt: time.Now().AddDate(-1, 0, 0)}) },
+			commit("1 year ago", "Initial version"))
+		for i, files := range t.later {
+			steps = append(steps, func() error { return write(mate, files) },
+				commit(fmt.Sprintf("%d months ago", 9-i), "Update "+t.file))
+		}
+	} else {
+		steps = append(steps, commit("now", "Initial version"),
+			gitStep(mate, "switch", "-q", "-c", branch),
+			func() error { return write(mate, t.branch) },
+			func() error { return save(decision.Decision{Branch: branch}) },
+			commit("now", "Clean up "+t.file),
+			gitStep(mate, "switch", "-q", "main"))
+	}
+	steps = append(steps,
+		gitStep(dir, "clone", "-q", "--bare", mate, remote),
+		gitStep(dir, "clone", "-q", remote, work))
 	for _, step := range steps {
 		if err := step(); err != nil {
 			return "", err
@@ -235,9 +283,20 @@ func summary(results []result) string {
 	return b.String()
 }
 
+// write writes files, and removes those whose text is empty.
 func write(dir string, files map[string]string) error {
 	for name, text := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if text == "" {
+			if err := os.Remove(path); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
 			return err
 		}
 	}

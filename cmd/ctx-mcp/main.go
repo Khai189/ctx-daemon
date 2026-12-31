@@ -19,6 +19,13 @@ import (
 	"github.com/Khai189/ctx-daemon/internal/ipc"
 )
 
+// instructions reach every agent that connects, so nobody has to edit rule files.
+const instructions = `This project keeps its decisions in the repository, where teammates' agents see them.
+
+Call record_decision when a choice was made that a teammate could not tell from the code and might undo: the user gave a reason or a constraint, or an approach was tried or considered and rejected. Record it with the change it belongs to, in the user's terms, and mention it in your reply so that the user can review the file. Do not record routine edits, bug fixes that explain themselves, or your own guesses at reasons.
+
+If a recorded decision no longer holds, record the new one with supersedes.`
+
 func main() {
 	log.SetFlags(0) // stderr only: stdout carries the protocol
 	dir := flag.String("dir", "", "project directory (default: $CLAUDE_PROJECT_DIR, then the current directory)")
@@ -35,7 +42,7 @@ func main() {
 	}
 
 	s := &shim{session: uuid.NewString(), dir: *dir}
-	server := mcp.NewServer(&mcp.Implementation{Name: "ctx-mcp", Version: "0.1.0"}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "ctx-mcp", Version: "0.3.0"}, &mcp.ServerOptions{Instructions: instructions})
 	addTool[api.RecordArgs](server, s, api.ToolRecord,
 		"Save an architectural decision, constraint or rejected approach as a file in the repository, so teammates' agents see it on every branch that contains it.")
 	addTool[api.ContextArgs](server, s, api.ToolContext,

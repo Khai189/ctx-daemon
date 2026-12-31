@@ -57,6 +57,25 @@ func (r *Repo) Uncommitted(dir string) (map[string]bool, error) {
 	return paths, nil
 }
 
+// ChangesSince counts the commits on this branch that changed files after the
+// commit that added the file added, and returns the date of the latest one.
+func (r *Repo) ChangesSince(added string, files []string) (count int, latest string, err error) {
+	start, err := git(r.Root, "log", "-1", "--diff-filter=A", "--format=%H", "--", ":(literal)"+added)
+	if err != nil || start == "" {
+		return 0, "", err // not committed yet
+	}
+	args := []string{"log", "--format=%as", start + "..HEAD", "--"}
+	for _, f := range files {
+		args = append(args, ":(literal)"+f)
+	}
+	out, err := git(r.Root, args...)
+	if err != nil || out == "" {
+		return 0, "", err
+	}
+	dates := strings.Split(out, "\n")
+	return len(dates), dates[0], nil
+}
+
 // RelPath converts p to a slash-separated path relative to the repository root.
 // Relative input is taken to be root-relative already.
 func (r *Repo) RelPath(p string) (string, error) {

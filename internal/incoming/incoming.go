@@ -157,42 +157,59 @@ func decodeBranch(ref string) string {
 // keyed by commit hashes. The zero value is ready to use.
 type Cache struct {
 	mu     sync.Mutex
-	merges map[[2]string]*merge
+	merges map[[2]string]*Effect
 }
 
 const maxCached = 2000
 
-// merge is the effect of merging one commit into another.
-type merge struct {
-	files     []string // that change; a rename counts as both names
-	conflicts []string
-	decisions []decision.Decision // that are added
+// Effect is what merging one commit into another would do.
+type Effect struct {
+	Files     []string // that change; a rename counts as both names
+	Conflicts []string
+	Decisions []decision.Decision // that are added
+}
+
+// Effect merges theirs into ours in memory.
+func (cache *Cache) Effect(ctx context.Context, root, ours, theirs string) (*Effect, error) {
+	f, closeFinder, err := cache.open(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	defer closeFinder()
+	return f.merge(ours, theirs)
+}
+
+// open returns a finder whose simulated merges write their objects to a scratch
+// directory, so that the user's repository does not accumulate garbage.
+func (cache *Cache) open(ctx context.Context, root string) (*finder, func(), error) {
+	f := &finder{cache: cache, ctx: ctx, root: root}
+	objects, err := f.git("rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return nil, nil, err
+	}
+	scratch, err := os.MkdirTemp("", "ctx-objects")
+	if err != nil {
+		return nil, nil, err
+	}
+	f.env = []string{"GIT_OBJECT_DIRECTORY=" + scratch, "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objects}
+	return f, func() { os.RemoveAll(scratch) }, nil
 }
 
 // Find compares HEAD with the last fetched state. known holds the IDs of
 // decisions already in the working tree, which are not reported again.
 func (cache *Cache) Find(ctx context.Context, repo *gitctx.Repo, paths []string, known map[string]bool) (*Report, error) {
-	f := &finder{cache: cache, ctx: ctx, root: repo.Root, paths: paths, known: known}
-	var err error
+	f, closeFinder, err := cache.open(ctx, repo.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer closeFinder()
+	f.paths, f.known = paths, known
 	if f.head, err = f.git("rev-parse", "--verify", "HEAD^{commit}"); err != nil {
 		return nil, err
 	}
 	if f.base, err = f.git("rev-parse", "--verify", refBase+"^{commit}"); err != nil {
 		return nil, err
 	}
-
-	// Simulated merges write objects. Send them to a scratch directory so that
-	// the user's repository does not accumulate garbage.
-	objects, err := f.git("rev-parse", "--path-format=absolute", "--git-path", "objects")
-	if err != nil {
-		return nil, err
-	}
-	scratch, err := os.MkdirTemp("", "ctx-objects")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(scratch)
-	f.env = []string{"GIT_OBJECT_DIRECTORY=" + scratch, "GIT_ALTERNATE_OBJECT_DIRECTORIES=" + objects}
 
 	branches, report, err := f.branches(repo.Branch)
 	if err != nil {
@@ -304,12 +321,12 @@ func (f *finder) inspect(c Change) (*Change, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range effect.decisions {
+	for _, d := range effect.Decisions {
 		if !f.known[d.ID] && slices.ContainsFunc(f.paths, d.AppliesTo) {
 			c.Decisions = append(c.Decisions, d)
 		}
 	}
-	for _, name := range effect.files {
+	for _, name := range effect.Files {
 		if slices.ContainsFunc(f.paths, func(q string) bool {
 			return q == "." || name == q || strings.HasPrefix(name, q+"/")
 		}) {
@@ -322,8 +339,8 @@ func (f *finder) inspect(c Change) (*Change, error) {
 		if err != nil {
 			return nil, err
 		}
-		c.Files = intersect(c.Files, onHead.files)
-		c.Conflicts = intersect(c.Files, onHead.conflicts)
+		c.Files = intersect(c.Files, onHead.Files)
+		c.Conflicts = intersect(c.Files, onHead.Conflicts)
 	}
 	if len(c.Files) > 0 && c.Branch != "" {
 		for _, target := range []string{f.base, f.head} {
@@ -344,7 +361,7 @@ func (f *finder) inspect(c Change) (*Change, error) {
 }
 
 // merge merges theirs into ours in memory. It touches no ref, index or file.
-func (f *finder) merge(ours, theirs string) (*merge, error) {
+func (f *finder) merge(ours, theirs string) (*Effect, error) {
 	key := [2]string{ours, theirs}
 	f.cache.mu.Lock()
 	m := f.cache.merges[key]
@@ -363,7 +380,7 @@ func (f *finder) merge(ours, theirs string) (*merge, error) {
 		return nil, errors.New("git merge-tree printed nothing")
 	}
 	tree := parts[0]
-	m = &merge{conflicts: parts[1:]}
+	m = &Effect{Conflicts: parts[1:]}
 
 	if out, err = f.git("diff-tree", "-r", "--no-renames", "--name-status", "-z", ours, tree); err != nil {
 		return nil, err
@@ -373,19 +390,19 @@ func (f *finder) merge(ours, theirs string) (*merge, error) {
 	for i := 0; i+1 < len(parts); i += 2 {
 		status, name := parts[i], parts[i+1]
 		if path.Dir(name) != decision.Dir || path.Ext(name) != ".json" {
-			m.files = append(m.files, name)
+			m.Files = append(m.Files, name)
 		} else if status == "A" {
 			added = append(added, name)
 		}
 	}
-	if m.decisions, err = f.readDecisions(tree, added); err != nil {
+	if m.Decisions, err = f.readDecisions(tree, added); err != nil {
 		return nil, err
 	}
 
 	f.cache.mu.Lock()
 	defer f.cache.mu.Unlock()
 	if f.cache.merges == nil || len(f.cache.merges) >= maxCached {
-		f.cache.merges = map[[2]string]*merge{}
+		f.cache.merges = map[[2]string]*Effect{}
 	}
 	f.cache.merges[key] = m
 	return m, nil

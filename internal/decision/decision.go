@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,13 +42,17 @@ type Decision struct {
 // Path returns the decision's file path relative to the repository root.
 func Path(id string) string { return Dir + "/" + id + ".json" }
 
-// Save assigns an ID and timestamp and writes d under root.
+// Save assigns an ID, and a timestamp unless d has one, and writes d under root.
 func Save(root string, d *Decision) error {
 	id, err := uuid.NewV7() // time-ordered, so directory listings are chronological
 	if err != nil {
 		return err
 	}
-	d.Format, d.ID, d.CreatedAt = format, id.String(), time.Now().UTC().Truncate(time.Second)
+	d.Format, d.ID = format, id.String()
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = time.Now()
+	}
+	d.CreatedAt = d.CreatedAt.UTC().Truncate(time.Second)
 	data, err := json.MarshalIndent(d, "", "  ")
 	if err != nil {
 		return err
@@ -80,12 +85,16 @@ func Parse(name string, data []byte) (Decision, error) {
 
 // AppliesTo reports whether d covers path: the file itself or a directory above it.
 func (d Decision) AppliesTo(path string) bool {
-	for _, f := range d.Files {
-		if f == "." || f == path || strings.HasPrefix(path, f+"/") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(d.Files, func(f string) bool { return covers(f, path) })
+}
+
+// Overlaps reports whether some file could fall under both decisions.
+func (d Decision) Overlaps(other Decision) bool {
+	return slices.ContainsFunc(d.Files, other.AppliesTo) || slices.ContainsFunc(other.Files, d.AppliesTo)
+}
+
+func covers(dir, path string) bool {
+	return dir == "." || dir == path || strings.HasPrefix(path, dir+"/")
 }
 
 // Load reads every decision present in the working tree. Files that cannot be

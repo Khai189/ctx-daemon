@@ -8,6 +8,11 @@ type task struct {
 	main   map[string]string // files on the default branch
 	branch map[string]string // files the teammate changed, in line with the decision
 
+	// With onMain, the decision is a year old and on the default branch instead, and
+	// each entry of later is a newer commit there.
+	onMain bool
+	later  []map[string]string
+
 	file, title, rationale, rejected string // the decision
 
 	// check is Python that runs in the finished repository and sets verdict to

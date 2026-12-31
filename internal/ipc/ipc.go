@@ -92,6 +92,14 @@ func (l *lockedListener) Close() error {
 
 // Call sends one request, starting the daemon first if it is not running.
 func Call(req api.Request) (string, error) {
+	if req.Dir != "" {
+		// The daemon has another working directory.
+		abs, err := filepath.Abs(req.Dir)
+		if err != nil {
+			return "", err
+		}
+		req.Dir = abs
+	}
 	dir, err := StateDir()
 	if err != nil {
 		return "", err
