@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "id": "test-b",
+  "title": "Prices are decimal strings",
+  "rationale": "The partner API needs text. Ping @octocat, see https://example.com",
+  "files": ["demo"],
+  "author": "Test",
+  "branch": "test/pr-check-b",
+  "created_at": "2026-12-31T00:00:00Z"
+}
