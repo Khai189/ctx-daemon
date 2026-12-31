@@ -341,14 +341,18 @@ func TestBranchNamesThatFileSystemsConfuse(t *testing.T) {
 	tm := newTeam(t)
 	names := []string{"Fix/Login", "fix/login", "aux", "a=b", "é", "v1.2"}
 	base := strings.TrimSpace(tm.git(tm.mate, "rev-parse", "main"))
+	var packed strings.Builder
 	for i, name := range names {
 		// Commit without a local branch, which this file system may not be able to hold.
 		tm.git(tm.mate, "switch", "-q", "--detach", base)
 		tm.edit(tm.mate, "f.txt", 5+5*i, name)
-		// Packed, as a server would keep them: loose refs would collide here too.
-		tm.git(tm.mate, "push", "-q", "origin", "HEAD:refs/heads/"+name)
-		tm.git(tm.remote, "pack-refs", "--all", "--prune")
+		tm.git(tm.mate, "push", "-q", "origin", fmt.Sprintf("HEAD:refs/keep/%d", i))
+		fmt.Fprintf(&packed, "%s refs/heads/%s\n", strings.TrimSpace(tm.git(tm.mate, "rev-parse", "HEAD")), name)
 	}
+	// The remote is a directory here, so git could not create these branches in it
+	// either. List them in packed-refs, which is one file and holds any name.
+	fmt.Fprintf(&packed, "%s refs/heads/main\n", base)
+	tm.write(tm.remote, "packed-refs", packed.String())
 	for range 2 { // a second fetch must not flip between them
 		for _, c := range tm.want(names...) {
 			if got := strings.TrimSpace(tm.git(tm.mate, "log", "-1", "--format=%s", c.Tip)); got != c.Branch {
