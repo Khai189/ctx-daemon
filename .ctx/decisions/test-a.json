@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "id": "test-a",
+  "title": "Prices are whole cents",
+  "rationale": "Floats caused rounding errors.",
+  "files": ["demo"],
+  "author": "Test",
+  "branch": "test/pr-check-a",
+  "created_at": "2026-12-31T00:00:00Z"
+}
