@@ -1,5 +1,3 @@
-//go:build unix
-
 // Package ipc connects shims to the single per-user daemon.
 package ipc
 
@@ -11,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/Khai189/ctx-daemon/internal/api"
@@ -23,7 +20,7 @@ var ErrRunning = errors.New("ctx-daemon is already running")
 const (
 	// Change this whenever api changes incompatibly, so that a new shim starts a
 	// new daemon instead of talking to an old one that is still running.
-	protocol = "v1"
+	protocol = "v2"
 
 	startTimeout = 5 * time.Second
 	callTimeout  = 30 * time.Second
@@ -52,11 +49,12 @@ func Listen(dir string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	ok, err := tryLock(lock)
+	if err == nil && !ok {
+		err = ErrRunning
+	}
+	if err != nil {
 		lock.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, ErrRunning
-		}
 		return nil, err
 	}
 	if err := os.Remove(socketPath(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -130,11 +128,8 @@ func startAndDial(dir string) (net.Conn, error) {
 		return nil, err
 	}
 	defer logFile.Close()
-	cmd := exec.Command(bin)
-	cmd.Dir = dir
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // outlive the editor
-	if err := cmd.Start(); err != nil {
+	cmd, err := startDetached(bin, dir, logFile)
+	if err != nil {
 		return nil, fmt.Errorf("start ctx-daemon: %w", err)
 	}
 	go cmd.Wait() // reap it if it loses the lock race and exits
@@ -151,7 +146,7 @@ func startAndDial(dir string) (net.Conn, error) {
 // editors launched from the desktop often lack ~/go/bin on PATH.
 func daemonBinary() (string, error) {
 	if self, err := os.Executable(); err == nil {
-		sibling := filepath.Join(filepath.Dir(self), "ctx-daemon")
+		sibling := filepath.Join(filepath.Dir(self), "ctx-daemon"+filepath.Ext(self))
 		if _, err := os.Stat(sibling); err == nil {
 			return sibling, nil
 		}

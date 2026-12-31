@@ -1,0 +1,7 @@
+{
+  "name": "ctx",
+  "version": "0.2.0",
+  "description": "Shows Claude the decisions behind a file, and teammates' unmerged work on it, when it opens the file.",
+  "author": { "name": "Khai189" },
+  "repository": "https://github.com/Khai189/ctx-daemon"
+}

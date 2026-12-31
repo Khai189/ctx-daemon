@@ -1,0 +1,12 @@
+{
+  "name": "ctx-daemon",
+  "description": "Shared, branch-aware memory for AI coding agents.",
+  "owner": { "name": "Khai189" },
+  "plugins": [
+    {
+      "name": "ctx",
+      "source": "./plugin",
+      "description": "Shows Claude the decisions behind a file, and teammates' unmerged work on it, when it opens the file."
+    }
+  ]
+}

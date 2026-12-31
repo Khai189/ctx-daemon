@@ -43,6 +43,9 @@ func main() {
 	addTool[api.ClaimArgs](server, s, api.ToolClaim,
 		"Announce for 15 minutes that you are editing files, and learn whether another session on this machine already is. Advisory: it does not block edits.")
 
+	addTool[api.HookArgs](server, s, api.ToolHook,
+		"Used by this server's Claude Code hooks. Agents should call get_file_context instead.")
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	err := server.Run(ctx, &mcp.StdioTransport{})
@@ -72,10 +75,15 @@ func addTool[A any](server *mcp.Server, s *shim, name, description string) {
 			if p := req.Session.InitializeParams(); p != nil && p.ClientInfo != nil {
 				editor = p.ClientInfo.Name
 			}
-			if name == api.ToolClaim {
+			if name == api.ToolClaim || name == api.ToolHook {
 				s.claimed.Store(true)
 			}
 			text, err := ipc.Call(api.Request{Op: name, Session: s.session, Editor: editor, Dir: s.dir, Args: raw})
+			if err != nil && name == api.ToolHook {
+				// An error would be shown on every file access.
+				log.Printf("hook: %v", err)
+				text, err = "{}", nil
+			}
 			if err != nil {
 				return nil, nil, err
 			}

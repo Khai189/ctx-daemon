@@ -8,6 +8,8 @@ const (
 	ToolRecord  = "record_decision"
 	ToolContext = "get_file_context"
 	ToolClaim   = "claim_file_intent"
+	// ToolHook is called by the Claude Code plugin's hooks, not by agents.
+	ToolHook = "claude_code_hook"
 	// OpRelease is sent by the shim when its editor disconnects. It is not an MCP tool.
 	OpRelease = "release_session"
 )
@@ -28,6 +30,13 @@ type ContextArgs struct {
 type ClaimArgs struct {
 	Files         []string `json:"files" jsonschema:"Files about to be edited, relative to the repository root"`
 	IntentSummary string   `json:"intent_summary" jsonschema:"What you are about to change"`
+}
+
+type HookArgs struct {
+	Event string `json:"event" jsonschema:"Hook event name"`
+	Tool  string `json:"tool,omitempty" jsonschema:"Tool about to run"`
+	File  string `json:"file,omitempty" jsonschema:"Absolute path the tool will use"`
+	Agent string `json:"agent,omitempty" jsonschema:"Subagent ID, if any"`
 }
 
 type Request struct {

@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 type Repo struct {
@@ -19,14 +23,16 @@ type Repo struct {
 }
 
 func Inspect(dir string) (*Repo, error) {
-	root, err := git(dir, "rev-parse", "--show-toplevel")
+	out, err := git(dir, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
 	if err != nil {
 		return nil, err
 	}
-	common, err := git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return nil, err
+	root, common, ok := strings.Cut(out, "\n")
+	if !ok {
+		return nil, fmt.Errorf("unexpected git rev-parse output %q", out)
 	}
+	// Git prints forward slashes on every system.
+	root, common = filepath.FromSlash(root), filepath.FromSlash(common)
 	// These two fail legitimately: detached HEAD, and no configured name.
 	branch, _ := git(root, "symbolic-ref", "--short", "-q", "HEAD")
 	author, _ := git(root, "config", "user.name")
@@ -68,7 +74,37 @@ func (r *Repo) RelPath(p string) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("%s is outside the repository %s", p, r.Root)
 	}
-	return filepath.ToSlash(rel), nil
+	return r.canonical(filepath.ToSlash(rel)), nil
+}
+
+// canonical spells rel the way git does. macOS and Windows accept other spellings
+// of a tracked file's name, but recording one would break the match on Linux.
+func (r *Repo) canonical(rel string) string {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		return rel
+	}
+	if runtime.GOOS == "darwin" {
+		rel = norm.NFC.String(rel) // as git does there (core.precomposeUnicode)
+	}
+	// The file may be new, so fall back to the nearest directory git knows.
+	for known := rel; known != "."; known = path.Dir(known) {
+		out, err := git(r.Root, "ls-files", "-z", "--", ":(icase,literal)"+known)
+		if err != nil {
+			return rel
+		}
+		if out == "" {
+			continue
+		}
+		names := strings.Split(strings.TrimRight(out, "\x00"), "\x00")
+		for _, n := range names {
+			if n == known || strings.HasPrefix(n, known+"/") {
+				return rel
+			}
+		}
+		depth := strings.Count(known, "/") + 1
+		return strings.Join(strings.Split(names[0], "/")[:depth], "/") + rel[len(known):]
+	}
+	return rel
 }
 
 // resolveDir resolves symlinks in dir, whose last components may not exist yet.

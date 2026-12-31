@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -226,4 +227,115 @@ func TestUnreachableRemoteKeepsLocalDecisions(t *testing.T) {
 	text := e.context("x.go")
 	e.want(text, "## local", true)
 	e.want(text, "fetching origin failed", true)
+}
+
+// Files as teammates on other systems and other releases leave them.
+func TestDecisionsFromOtherSystemsAndVersions(t *testing.T) {
+	e := setup(t)
+	e.record("local", "x.go")
+	for id, body := range map[string]string{
+		"crlf":   "{\r\n  \"id\": \"crlf\",\r\n  \"title\": \"from windows\",\r\n  \"files\": [\"x.go\"]\r\n}\r\n",
+		"extra":  `{"format": 1, "id": "extra", "title": "with extra field", "files": ["x.go"], "later_addition": {"a": 1}}`,
+		"future": `{"format": 99, "id": "future", "title": "from the future", "files": ["x.go"]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(e.dir, decision.Dir, id+".json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := e.context("x.go")
+	e.want(text, "## local", true)
+	e.want(text, "## from windows", true)
+	e.want(text, "## with extra field", true)
+	e.want(text, "## from the future", false)
+	e.want(text, "newer version of ctx-daemon", true)
+}
+
+func TestPathsAreRecordedAsGitSpellsThem(t *testing.T) {
+	e := setup(t)
+	if err := os.MkdirAll(filepath.Join(e.dir, "Src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.dir, "Src", "Caf\u00e9.go"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.commit("files")
+	recorded := func(file string) string {
+		id := e.record("d", file)
+		data, err := os.ReadFile(filepath.Join(e.dir, filepath.FromSlash(decision.Path(id))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := decision.Parse(id+".json", data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.Files[0]
+	}
+	native := filepath.Join(e.dir, "Src", "new", "x.go") // backslashes on Windows
+	if got := recorded(native); got != "Src/new/x.go" {
+		t.Errorf("%s was recorded as %s", native, got)
+	}
+	if runtime.GOOS == "linux" {
+		return // other spellings are other files
+	}
+	for in, want := range map[string]string{
+		"src/caf\u00e9.go": "Src/Caf\u00e9.go",
+		"SRC/new.go":       "Src/new.go",
+	} {
+		if got := recorded(in); got != want {
+			t.Errorf("%q was recorded as %q, want %q", in, got, want)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if got := recorded("Src/Cafe\u0301.go"); got != "Src/Caf\u00e9.go" { // decomposed
+			t.Errorf("recorded as %q", got)
+		}
+	}
+}
+
+func TestHook(t *testing.T) {
+	e := setup(t)
+	hook := func(session, event, tool, agent string) string {
+		return e.call(session, api.ToolHook, api.HookArgs{
+			Event: event, Tool: tool, Agent: agent, File: filepath.Join(e.dir, "x.go")})
+	}
+	if got := hook("s1", "PreToolUse", "Read", ""); got != "{}" {
+		t.Errorf("with nothing to say: %s", got)
+	}
+	e.record("use keys", "x.go")
+
+	var out struct {
+		HookSpecificOutput struct{ HookEventName, AdditionalContext, PermissionDecision string }
+	}
+	if err := json.Unmarshal([]byte(hook("s1", "PreToolUse", "Read", "")), &out); err != nil {
+		t.Fatal(err)
+	}
+	e.want(out.HookSpecificOutput.AdditionalContext, "use keys", true)
+	if out.HookSpecificOutput.HookEventName != "PreToolUse" || out.HookSpecificOutput.PermissionDecision != "" {
+		t.Errorf("output = %+v", out)
+	}
+
+	e.want(hook("s1", "PreToolUse", "Edit", ""), "use keys", false)   // already told
+	e.want(hook("s1", "PreToolUse", "Read", "sub"), "use keys", true) // a subagent was not
+	e.record("second", "x.go")
+	e.want(hook("s1", "PreToolUse", "Read", ""), "second", true) // news
+	hook("s1", "SessionStart", "", "")                           // compacted
+	e.want(hook("s1", "PreToolUse", "Read", ""), "use keys", true)
+
+	// Editing announces itself to other sessions, and reading does not.
+	e.want(hook("s2", "PreToolUse", "Read", ""), "being edited by another session", true)
+	e.want(hook("s1", "PreToolUse", "Read", ""), "being edited", false)
+
+	e.call("s1", api.ToolClaim, api.ClaimArgs{Files: []string{"x.go"}, IntentSummary: "rename Foo"})
+	hook("s1", "PreToolUse", "Edit", "")
+	e.want(e.call("s2", api.ToolContext, api.ContextArgs{Files: []string{"x.go"}}), "rename Foo", true)
+}
+
+func TestHookIsSilentOutsideRepositories(t *testing.T) {
+	e := setup(t)
+	for _, file := range []string{filepath.Join(t.TempDir(), "x.go"), "relative.go", ""} {
+		if got := e.call("s1", api.ToolHook, api.HookArgs{Event: "PreToolUse", Tool: "Write", File: file}); got != "{}" {
+			t.Errorf("%q: %s", file, got)
+		}
+	}
 }

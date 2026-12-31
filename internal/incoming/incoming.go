@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,7 +30,8 @@ const (
 	// Fetched branches are kept apart from the user's refs/remotes. Moving those
 	// in the background would defeat the protection of push --force-with-lease.
 	refBase  = "refs/ctx/HEAD" // the remote's default branch
-	refHeads = "refs/ctx/heads/"
+	refHeads = "refs/ctx/branches/"
+	refAll   = "refs/ctx/"
 
 	maxAge      = 30 * 24 * time.Hour
 	maxBranches = 50
@@ -66,19 +68,111 @@ func Fetched(ctx context.Context, repo *gitctx.Repo) bool {
 
 // Fetch updates the private copy of the remote's branches. It never prompts.
 func Fetch(ctx context.Context, repo *gitctx.Repo) error {
-	env := []string{"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=true", "SSH_ASKPASS_REQUIRE=never"}
-	_, err := gitctx.Run(ctx, repo.Root, env,
+	env := []string{"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=true", "SSH_ASKPASS_REQUIRE=never", "GCM_INTERACTIVE=never"}
+	out, err := gitctx.Run(ctx, repo.Root, env, "ls-remote", remote, "HEAD", "refs/heads/*")
+	if err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	var refspecs strings.Builder
+	for _, line := range strings.Split(out, "\n") {
+		_, ref, _ := strings.Cut(line, "\t")
+		local := refBase
+		if name, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+			local = refHeads + encodeBranch(name)
+		} else if ref != "HEAD" {
+			continue
+		}
+		want[local] = true
+		fmt.Fprintf(&refspecs, "+%s:%s\n", ref, local)
+	}
+	if !want[refBase] {
+		return errors.New("the remote has no default branch")
+	}
+
+	// Delete before fetching: a stale "a" would stand in the way of a new "a/b".
+	have, err := gitctx.Run(ctx, repo.Root, nil, "for-each-ref", "--format=%(refname)", refAll)
+	if err != nil {
+		return err
+	}
+	var deletes strings.Builder
+	for _, ref := range strings.Split(have, "\n") {
+		if ref != "" && !want[ref] {
+			fmt.Fprintf(&deletes, "delete %s\n", ref)
+		}
+	}
+	if deletes.Len() > 0 {
+		if _, err := gitctx.RunInput(ctx, repo.Root, nil, deletes.String(), "update-ref", "--stdin"); err != nil {
+			return err
+		}
+	}
+	_, err = gitctx.RunInput(ctx, repo.Root, env, refspecs.String(),
 		"-c", "maintenance.auto=false", "-c", "gc.auto=0",
-		"fetch", "--quiet", "--prune", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
 		"--refmap=", // do not also update refs/remotes
-		remote, "+HEAD:"+refBase, "+refs/heads/*:"+refHeads+"*")
+		"--stdin", remote)
 	return err
+}
+
+// encodeBranch turns a branch name into a ref name that is distinct on every file
+// system. Git stores refs as files, so on macOS and Windows "Fix" and "fix" would
+// overwrite each other, and Windows cannot store names such as "aux".
+func encodeBranch(name string) string {
+	var b strings.Builder
+	b.WriteByte('_') // no path component is then a reserved name
+	for _, c := range []byte(name) {
+		switch {
+		case c == '/':
+			b.WriteString("/_")
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '_':
+			b.WriteByte(c)
+		default:
+			fmt.Fprintf(&b, "=%02x", c)
+		}
+	}
+	return b.String()
+}
+
+func decodeBranch(ref string) string {
+	parts := strings.Split(ref, "/")
+	for i, p := range parts {
+		p = strings.TrimPrefix(p, "_")
+		var b strings.Builder
+		for j := 0; j < len(p); j++ {
+			if p[j] == '=' && j+2 < len(p) {
+				if v, err := strconv.ParseUint(p[j+1:j+3], 16, 8); err == nil {
+					b.WriteByte(byte(v))
+					j += 2
+					continue
+				}
+			}
+			b.WriteByte(p[j])
+		}
+		parts[i] = b.String()
+	}
+	return strings.Join(parts, "/")
+}
+
+// Cache remembers simulated merges. Entries never go stale, because they are
+// keyed by commit hashes. The zero value is ready to use.
+type Cache struct {
+	mu     sync.Mutex
+	merges map[[2]string]*merge
+}
+
+const maxCached = 2000
+
+// merge is the effect of merging one commit into another.
+type merge struct {
+	files     []string // that change; a rename counts as both names
+	conflicts []string
+	decisions []decision.Decision // that are added
 }
 
 // Find compares HEAD with the last fetched state. known holds the IDs of
 // decisions already in the working tree, which are not reported again.
-func Find(ctx context.Context, repo *gitctx.Repo, paths []string, known map[string]bool) (*Report, error) {
-	f := &finder{ctx: ctx, root: repo.Root, paths: paths, known: known}
+func (cache *Cache) Find(ctx context.Context, repo *gitctx.Repo, paths []string, known map[string]bool) (*Report, error) {
+	f := &finder{cache: cache, ctx: ctx, root: repo.Root, paths: paths, known: known}
 	var err error
 	if f.head, err = f.git("rev-parse", "--verify", "HEAD^{commit}"); err != nil {
 		return nil, err
@@ -131,6 +225,7 @@ func Find(ctx context.Context, repo *gitctx.Repo, paths []string, known map[stri
 }
 
 type finder struct {
+	cache      *Cache
 	ctx        context.Context
 	root       string
 	env        []string
@@ -180,7 +275,7 @@ func (f *finder) branches(current string) ([]Change, *Report, error) {
 			list = append(list, c)
 			continue
 		}
-		c.Branch = strings.TrimPrefix(field[1], refHeads)
+		c.Branch = decodeBranch(strings.TrimPrefix(field[1], refHeads))
 		switch {
 		case c.Branch == current || seen[c.Tip]:
 		case time.Since(c.When) > maxAge:
@@ -205,56 +300,43 @@ func (f *finder) branches(current string) ([]Change, *Report, error) {
 func (f *finder) inspect(c Change) (*Change, error) {
 	// Measure a branch against the default branch, not HEAD. Otherwise, when HEAD
 	// is behind, everything merged since would be blamed on every newer branch.
-	merged, _, err := f.merge(c.Base, c.Tip)
+	effect, err := f.merge(c.Base, c.Tip)
 	if err != nil {
 		return nil, err
 	}
-	files, decisionFiles, err := f.changed(c.Base, merged)
-	if err != nil {
-		return nil, err
-	}
-	for _, p := range decisionFiles {
-		data, err := f.git("cat-file", "blob", merged+":"+p)
-		if err != nil {
-			return nil, err
-		}
-		d, err := decision.Parse(path.Base(p), []byte(data))
-		if err != nil || f.known[d.ID] {
-			continue // a malformed file is its branch's problem, reported once merged
-		}
-		for _, q := range f.paths {
-			if d.AppliesTo(q) {
-				c.Decisions = append(c.Decisions, d)
-				break
-			}
+	for _, d := range effect.decisions {
+		if !f.known[d.ID] && slices.ContainsFunc(f.paths, d.AppliesTo) {
+			c.Decisions = append(c.Decisions, d)
 		}
 	}
-	if len(files) > 0 {
-		ours, conflicts, err := f.merge(f.head, c.Tip)
-		if err != nil {
-			return nil, err
+	for _, name := range effect.files {
+		if slices.ContainsFunc(f.paths, func(q string) bool {
+			return q == "." || name == q || strings.HasPrefix(name, q+"/")
+		}) {
+			c.Files = append(c.Files, name)
 		}
+	}
+	if len(c.Files) > 0 {
 		// HEAD may already have the work, for example by cherry-pick.
-		missing, _, err := f.changed(f.head, ours)
+		onHead, err := f.merge(f.head, c.Tip)
 		if err != nil {
 			return nil, err
 		}
-		files = intersect(files, missing)
-		c.Conflicts = intersect(files, conflicts)
+		c.Files = intersect(c.Files, onHead.files)
+		c.Conflicts = intersect(c.Files, onHead.conflicts)
 	}
-	if len(files) > 0 && c.Branch != "" {
+	if len(c.Files) > 0 && c.Branch != "" {
 		for _, target := range []string{f.base, f.head} {
-			landed, err := f.landed(target, c.Tip, files)
+			landed, err := f.landed(target, c.Tip, c.Files)
 			if err != nil {
 				return nil, err
 			}
 			if landed {
-				files, c.Conflicts = nil, nil
+				c.Files, c.Conflicts = nil, nil
 				break
 			}
 		}
 	}
-	c.Files = files
 	if len(c.Files) == 0 && len(c.Decisions) == 0 {
 		return nil, nil
 	}
@@ -262,40 +344,92 @@ func (f *finder) inspect(c Change) (*Change, error) {
 }
 
 // merge merges theirs into ours in memory. It touches no ref, index or file.
-func (f *finder) merge(ours, theirs string) (tree string, conflicts []string, err error) {
+func (f *finder) merge(ours, theirs string) (*merge, error) {
+	key := [2]string{ours, theirs}
+	f.cache.mu.Lock()
+	m := f.cache.merges[key]
+	f.cache.mu.Unlock()
+	if m != nil {
+		return m, nil
+	}
+
 	out, err := f.git("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", ours, theirs)
 	var exit *exec.ExitError
 	if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) { // 1 means conflicts
-		return "", nil, err
+		return nil, err
 	}
-	parts := strings.Split(strings.TrimRight(out, "\x00"), "\x00")
-	return parts[0], parts[1:], nil
-}
+	parts := splitNul(out)
+	if len(parts) == 0 {
+		return nil, errors.New("git merge-tree printed nothing")
+	}
+	tree := parts[0]
+	m = &merge{conflicts: parts[1:]}
 
-// changed lists the requested files that differ between two trees, and the
-// decision files that the second one adds. A rename counts as both names.
-func (f *finder) changed(from, to string) (files, decisionFiles []string, err error) {
-	out, err := f.git("diff-tree", "-r", "--no-renames", "--name-status", "-z", from, to)
-	if err != nil {
-		return nil, nil, err
+	if out, err = f.git("diff-tree", "-r", "--no-renames", "--name-status", "-z", ours, tree); err != nil {
+		return nil, err
 	}
-	parts := strings.Split(strings.TrimRight(out, "\x00"), "\x00")
+	parts = splitNul(out)
+	var added []string
 	for i := 0; i+1 < len(parts); i += 2 {
 		status, name := parts[i], parts[i+1]
-		if path.Dir(name) == decision.Dir && path.Ext(name) == ".json" {
-			if status == "A" {
-				decisionFiles = append(decisionFiles, name)
-			}
-			continue
-		}
-		for _, q := range f.paths {
-			if q == "." || name == q || strings.HasPrefix(name, q+"/") {
-				files = append(files, name)
-				break
-			}
+		if path.Dir(name) != decision.Dir || path.Ext(name) != ".json" {
+			m.files = append(m.files, name)
+		} else if status == "A" {
+			added = append(added, name)
 		}
 	}
-	return files, decisionFiles, nil
+	if m.decisions, err = f.readDecisions(tree, added); err != nil {
+		return nil, err
+	}
+
+	f.cache.mu.Lock()
+	defer f.cache.mu.Unlock()
+	if f.cache.merges == nil || len(f.cache.merges) >= maxCached {
+		f.cache.merges = map[[2]string]*merge{}
+	}
+	f.cache.merges[key] = m
+	return m, nil
+}
+
+// readDecisions skips malformed files: they are their branch's problem, and are
+// reported once they are merged.
+func (f *finder) readDecisions(tree string, names []string) ([]decision.Decision, error) {
+	var input strings.Builder
+	var asked []string
+	for _, n := range names {
+		if !strings.Contains(n, "\n") {
+			asked = append(asked, n)
+			fmt.Fprintf(&input, "%s:%s\n", tree, n)
+		}
+	}
+	if len(asked) == 0 {
+		return nil, nil
+	}
+	out, err := gitctx.RunInput(f.ctx, f.root, f.env, input.String(), "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	var found []decision.Decision
+	for _, name := range asked {
+		header, rest, _ := strings.Cut(out, "\n") // "<hash> blob <size>"
+		size, err := strconv.Atoi(header[strings.LastIndexByte(header, ' ')+1:])
+		if err != nil {
+			return nil, fmt.Errorf("unexpected git cat-file output %q", header)
+		}
+		size = min(size, len(rest)) // the last newline of the output is trimmed
+		if d, err := decision.Parse(path.Base(name), []byte(rest[:size])); err == nil {
+			found = append(found, d)
+		}
+		out = strings.TrimPrefix(rest[size:], "\n")
+	}
+	return found, nil
+}
+
+func splitNul(s string) []string {
+	if s = strings.TrimRight(s, "\x00"); s == "" {
+		return nil
+	}
+	return strings.Split(s, "\x00")
 }
 
 // landed detects work that target took by squash, rebase or cherry-pick and has

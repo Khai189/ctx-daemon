@@ -8,11 +8,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/Khai189/ctx-daemon/internal/daemon"
 	"github.com/Khai189/ctx-daemon/internal/ipc"
 	"github.com/Khai189/ctx-daemon/internal/store"
 )
+
+const idleLimit = time.Hour
 
 func main() {
 	if err := run(); err != nil && !errors.Is(err, ipc.ErrRunning) {
@@ -41,5 +44,7 @@ func run() error {
 	context.AfterFunc(ctx, func() { ln.Close() })
 
 	log.Printf("ctx-daemon serving from %s", dir)
-	return (&daemon.Daemon{Store: st}).Serve(ln)
+	d := &daemon.Daemon{Store: st}
+	go d.CloseWhenIdle(ln, idleLimit)
+	return d.Serve(ln)
 }

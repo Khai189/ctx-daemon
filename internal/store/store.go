@@ -139,16 +139,20 @@ func ftsQuery(text string) string {
 	return strings.Join(words, " OR ")
 }
 
-// PutClaims adds claims, or renews those the same session already holds.
-func (s *Store) PutClaims(claims []Claim) error {
+// PutClaims adds claims, or renews those the same session already holds. With
+// keepSummary, a renewed claim keeps the summary it had.
+func (s *Store) PutClaims(claims []Claim, keepSummary bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	for _, c := range claims {
-		if _, err := tx.Exec("INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			c.Repo, c.Path, c.Session, c.Author, c.Editor, c.Branch, c.Summary, c.ExpiresAt.Unix()); err != nil {
+		if _, err := tx.Exec(`
+			INSERT INTO claims VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+			ON CONFLICT DO UPDATE SET branch = ?6, expires_at = ?8,
+				summary = CASE WHEN ?9 THEN summary ELSE ?7 END`,
+			c.Repo, c.Path, c.Session, c.Author, c.Editor, c.Branch, c.Summary, c.ExpiresAt.Unix(), keepSummary); err != nil {
 			return err
 		}
 	}

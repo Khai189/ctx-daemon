@@ -113,7 +113,7 @@ func (tm *team) report(paths ...string) *Report {
 	if err := Fetch(context.Background(), repo); err != nil {
 		tm.Fatal(err)
 	}
-	r, err := Find(context.Background(), repo, paths, nil)
+	r, err := new(Cache).Find(context.Background(), repo, paths, nil)
 	if err != nil {
 		tm.Fatal(err)
 	}
@@ -333,6 +333,53 @@ func TestShallowClone(t *testing.T) {
 	tm.edit(tm.mate, "f.txt", 5, "a")
 	tm.push()
 	tm.me += "-shallow"
-	tm.git(filepath.Dir(tm.me), "clone", "-q", "--depth=1", "file://"+tm.remote, tm.me)
+	tm.git(filepath.Dir(tm.me), "clone", "-q", "--depth=1", "file:///"+strings.TrimPrefix(filepath.ToSlash(tm.remote), "/"), tm.me)
 	tm.want("feat")
+}
+
+func TestBranchNamesThatFileSystemsConfuse(t *testing.T) {
+	tm := newTeam(t)
+	names := []string{"Fix/Login", "fix/login", "aux", "a=b", "é", "v1.2"}
+	base := strings.TrimSpace(tm.git(tm.mate, "rev-parse", "main"))
+	for i, name := range names {
+		// Commit without a local branch, which this file system may not be able to hold.
+		tm.git(tm.mate, "switch", "-q", "--detach", base)
+		tm.edit(tm.mate, "f.txt", 5+5*i, name)
+		// Packed, as a server would keep them: loose refs would collide here too.
+		tm.git(tm.mate, "push", "-q", "origin", "HEAD:refs/heads/"+name)
+		tm.git(tm.remote, "pack-refs", "--all", "--prune")
+	}
+	for range 2 { // a second fetch must not flip between them
+		for _, c := range tm.want(names...) {
+			if got := strings.TrimSpace(tm.git(tm.mate, "log", "-1", "--format=%s", c.Tip)); got != c.Branch {
+				t.Errorf("branch %q shows the commit of %q", c.Branch, got)
+			}
+		}
+	}
+}
+
+func TestBranchReplacedByDirectory(t *testing.T) {
+	tm := newTeam(t)
+	tm.branch("feat")
+	tm.edit(tm.mate, "f.txt", 5, "a")
+	tm.push()
+	tm.want("feat")
+	tm.git(tm.mate, "push", "-q", "origin", ":feat")
+	tm.git(tm.mate, "push", "-q", "origin", "feat:refs/heads/feat/login")
+	tm.want("feat/login")
+}
+
+func FuzzBranchEncoding(f *testing.F) {
+	for _, s := range []string{"main", "Feat/X", "a=41", "_/__", "é"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, name string) {
+		enc := encodeBranch(name)
+		if got := decodeBranch(enc); got != name {
+			t.Errorf("%q became %q", name, got)
+		}
+		if strings.ToLower(enc) != enc {
+			t.Errorf("%q depends on letter case", enc)
+		}
+	})
 }

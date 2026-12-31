@@ -55,42 +55,44 @@ func (f *fetcher) refresh(repo *gitctx.Repo) *fetchState {
 	return st
 }
 
-// writeIncoming describes unmerged remote work on files. Problems become notes,
-// so that they never hide the decisions already on this branch.
-func (d *Daemon) writeIncoming(b *strings.Builder, repo *gitctx.Repo, files []string, known map[string]bool) {
+// findIncoming looks for remote work on files that this branch lacks. Problems
+// become notes, so that they never hide the decisions already on this branch.
+func (d *Daemon) findIncoming(repo *gitctx.Repo, files []string, known map[string]bool, wait time.Duration) (changes []incoming.Change, notes []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), incomingLimit)
 	defer cancel()
 	if !incoming.HasRemote(ctx, repo) {
-		return
+		return nil, nil
 	}
 	st := d.fetch.refresh(repo)
 	if !incoming.Fetched(ctx, repo) {
 		select {
 		case <-st.done:
-		case <-time.After(firstFetchWait):
-			b.WriteString("\nNote: teammates' branches are still being fetched; ask again shortly.\n")
-			return
+		case <-time.After(wait):
+			return nil, []string{"teammates' branches are still being fetched; ask again shortly"}
 		}
 	}
 	select {
 	case <-st.done:
 		if st.err != nil {
-			b.WriteString("\nNote: fetching origin failed (details in daemon.log), so teammates' branches may be out of date or missing.\n")
+			notes = append(notes, "fetching origin failed (details in daemon.log), so teammates' branches may be out of date or missing")
 		}
 	default: // still running: use what the previous fetch found
 	}
 	if !incoming.Fetched(ctx, repo) {
-		return
+		return nil, notes
 	}
-	report, err := incoming.Find(ctx, repo, files, known)
+	report, err := d.merges.Find(ctx, repo, files, known)
 	if err != nil {
-		fmt.Fprintf(b, "\nNote: could not check teammates' branches: %v\n", err)
-		return
+		return nil, append(notes, fmt.Sprintf("could not check teammates' branches: %v", err))
 	}
-	if len(report.Changes) > 0 {
+	return report.Changes, append(notes, report.Notes...)
+}
+
+func writeIncoming(b *strings.Builder, changes []incoming.Change, known map[string]bool) {
+	if len(changes) > 0 {
 		b.WriteString("\n# Incoming work that this branch does not have\n")
 	}
-	for _, c := range report.Changes {
+	for _, c := range changes {
 		if c.Branch == "" {
 			fmt.Fprintf(b, "\n## Already merged to the default branch (this branch is behind)\n")
 		} else {
@@ -117,9 +119,6 @@ func (d *Daemon) writeIncoming(b *strings.Builder, repo *gitctx.Repo, files []st
 				}
 			}
 		}
-	}
-	for _, n := range report.Notes {
-		fmt.Fprintf(b, "\nNote: %s\n", n)
 	}
 }
 

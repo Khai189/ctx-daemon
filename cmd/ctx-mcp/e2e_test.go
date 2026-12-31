@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -26,7 +25,6 @@ func TestEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(state) })
 	for _, c := range [][]string{
 		{"go", "build", "-o", bin + "/", "../..."},
 		{"git", "init", "-q", repo},
@@ -85,8 +83,8 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	tools, err := sessions[0].ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 3 {
-		t.Errorf("ListTools = %v, %v; want 3 tools", tools, err)
+	if err != nil || len(tools.Tools) != 4 {
+		t.Errorf("ListTools = %v, %v; want 4 tools", tools, err)
 	}
 
 	// Disconnecting releases claims.
@@ -102,16 +100,34 @@ func TestEndToEnd(t *testing.T) {
 }
 
 func stopDaemon(t *testing.T, state string) {
-	data, err := os.ReadFile(filepath.Join(state, "v1", "daemon.lock"))
+	lock, err := filepath.Glob(filepath.Join(state, "*", "daemon.lock"))
+	if err != nil || len(lock) != 1 {
+		t.Errorf("daemon.lock: %v %v", lock, err)
+		return
+	}
+	data, err := os.ReadFile(lock[0])
 	if err != nil {
-		return // never started
+		t.Error(err)
+		return
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil {
-		t.Errorf("daemon.lock: %v", err)
+		t.Error(err)
 		return
 	}
-	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+	p, err := os.FindProcess(pid)
+	if err == nil {
+		err = p.Kill()
+	}
+	if err != nil {
 		t.Errorf("stop daemon: %v", err)
 	}
+	// Windows cannot delete the files of a process until it is gone.
+	for range 100 {
+		if err = os.RemoveAll(state); err == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Error(err)
 }

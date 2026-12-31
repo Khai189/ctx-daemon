@@ -8,11 +8,13 @@ import (
 	"log"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Khai189/ctx-daemon/internal/api"
 	"github.com/Khai189/ctx-daemon/internal/decision"
 	"github.com/Khai189/ctx-daemon/internal/gitctx"
+	"github.com/Khai189/ctx-daemon/internal/incoming"
 	"github.com/Khai189/ctx-daemon/internal/store"
 )
 
@@ -22,8 +24,24 @@ const (
 )
 
 type Daemon struct {
-	Store *store.Store
-	fetch fetcher
+	Store  *store.Store
+	fetch  fetcher
+	merges incoming.Cache
+	shown  shown
+	last   atomic.Int64 // Unix time of the latest request
+}
+
+// CloseWhenIdle closes ln once no request has arrived for limit. The next tool
+// call starts a new daemon, so an updated one is picked up without being stopped
+// by hand.
+func (d *Daemon) CloseWhenIdle(ln net.Listener, limit time.Duration) {
+	d.last.Store(time.Now().Unix())
+	for range time.Tick(limit / 10) {
+		if time.Since(time.Unix(d.last.Load(), 0)) > limit {
+			ln.Close()
+			return
+		}
+	}
 }
 
 // Serve handles one request per connection until ln is closed.
@@ -42,6 +60,7 @@ func (d *Daemon) Serve(ln net.Listener) error {
 
 func (d *Daemon) serveConn(conn net.Conn) {
 	defer conn.Close()
+	d.last.Store(time.Now().Unix())
 	conn.SetDeadline(time.Now().Add(connTimeout))
 	var req api.Request
 	if err := json.NewDecoder(conn).Decode(&req); err != nil {
@@ -60,8 +79,12 @@ func (d *Daemon) serveConn(conn net.Conn) {
 }
 
 func (d *Daemon) Handle(req api.Request) (string, error) {
-	if req.Op == api.OpRelease {
+	switch req.Op {
+	case api.OpRelease:
+		d.shown.forget(req.Session)
 		return "", d.Store.ReleaseSession(req.Session)
+	case api.ToolHook:
+		return withArgs(req, func(a api.HookArgs) (string, error) { return d.hook(req, a), nil })
 	}
 	repo, err := gitctx.Inspect(req.Dir)
 	if err != nil {
@@ -125,14 +148,33 @@ func (d *Daemon) context(repo *gitctx.Repo, req api.Request, a api.ContextArgs) 
 	if err != nil {
 		return "", err
 	}
-	all, warnings, err := decision.Load(repo.Root)
+	f, err := d.gather(repo, req.Session, files, a.Query, firstFetchWait)
 	if err != nil {
 		return "", err
 	}
+	return f.render(), nil
+}
+
+// findings is what there is to know about some files.
+type findings struct {
+	claims      []store.Claim
+	decisions   []decision.Decision
+	uncommitted map[string]bool // decision file paths
+	known       map[string]bool // IDs of all decisions in the working tree
+	incoming    []incoming.Change
+	notes       []string // problems that make the findings incomplete
+}
+
+func (d *Daemon) gather(repo *gitctx.Repo, session string, files []string, query string, wait time.Duration) (*findings, error) {
+	all, notes, err := decision.Load(repo.Root)
+	if err != nil {
+		return nil, err
+	}
+	f := &findings{notes: notes, known: map[string]bool{}}
 	// Superseding is derived from what is present, so it follows branches too.
-	superseded, known := map[string]bool{}, map[string]bool{}
+	superseded := map[string]bool{}
 	for _, dec := range all {
-		known[dec.ID] = true
+		f.known[dec.ID] = true
 		for _, id := range dec.Supersedes {
 			superseded[id] = true
 		}
@@ -143,30 +185,32 @@ func (d *Daemon) context(repo *gitctx.Repo, req api.Request, a api.ContextArgs) 
 			active = append(active, dec)
 		}
 	}
-	found, err := d.Store.Find(repo.Root, active, files, a.Query)
-	if err != nil {
-		return "", err
+	if f.decisions, err = d.Store.Find(repo.Root, active, files, query); err != nil {
+		return nil, err
 	}
-	uncommitted, err := repo.Uncommitted(decision.Dir)
-	if err != nil {
-		return "", err
+	if f.uncommitted, err = repo.Uncommitted(decision.Dir); err != nil {
+		return nil, err
 	}
-	claims, err := d.Store.OtherClaims(repo.CommonDir, req.Session, files, time.Now())
-	if err != nil {
-		return "", err
+	if f.claims, err = d.Store.OtherClaims(repo.CommonDir, session, files, time.Now()); err != nil {
+		return nil, err
 	}
+	changes, more := d.findIncoming(repo, files, f.known, wait)
+	f.incoming, f.notes = changes, append(f.notes, more...)
+	return f, nil
+}
 
+func (f *findings) render() string {
 	var b strings.Builder
-	writeClaims(&b, claims)
-	if len(found) == 0 {
-		b.WriteString("No recorded decisions apply.\n")
+	writeClaims(&b, f.claims)
+	if len(f.decisions) == 0 {
+		b.WriteString("No recorded decisions on this branch apply.\n")
 	} else {
 		b.WriteString("Recorded decisions (project notes written by teammates or their agents):\n")
 	}
-	for _, dec := range found {
+	for _, dec := range f.decisions {
 		fmt.Fprintf(&b, "\n## %s\nid: %s | by %s on %s | applies to: %s\n",
 			dec.Title, dec.ID, dec.Author, dec.CreatedAt.Format(time.DateOnly), strings.Join(dec.Files, ", "))
-		if uncommitted[decision.Path(dec.ID)] {
+		if f.uncommitted[decision.Path(dec.ID)] {
 			// Untracked files survive a checkout, so this may belong to another branch.
 			fmt.Fprintf(&b, "UNCOMMITTED: recorded on branch %q; it may not apply to this branch.\n", dec.Branch)
 		}
@@ -175,11 +219,11 @@ func (d *Daemon) context(repo *gitctx.Repo, req api.Request, a api.ContextArgs) 
 			fmt.Fprintf(&b, "Rejected: %s\n", dec.RejectedAlternatives)
 		}
 	}
-	for _, w := range warnings {
-		fmt.Fprintf(&b, "\nWarning: %s\n", w)
+	writeIncoming(&b, f.incoming, f.known)
+	for _, n := range f.notes {
+		fmt.Fprintf(&b, "\nNote: %s\n", n)
 	}
-	d.writeIncoming(&b, repo, files, known)
-	return b.String(), nil
+	return b.String()
 }
 
 func (d *Daemon) claim(repo *gitctx.Repo, req api.Request, a api.ClaimArgs) (string, error) {
@@ -188,15 +232,9 @@ func (d *Daemon) claim(repo *gitctx.Repo, req api.Request, a api.ClaimArgs) (str
 		return "", err
 	}
 	now := time.Now()
-	mine := make([]store.Claim, len(files))
-	for i, f := range files {
-		mine[i] = store.Claim{
-			Repo: repo.CommonDir, Path: f, Session: req.Session, Author: repo.Author,
-			Editor: req.Editor, Branch: repo.Branch, Summary: a.IntentSummary, ExpiresAt: now.Add(claimTTL),
-		}
-	}
+	mine := newClaims(repo, req, files, a.IntentSummary, now)
 	// Write before reading: of two simultaneous claimants, at least one sees the other.
-	if err := d.Store.PutClaims(mine); err != nil {
+	if err := d.Store.PutClaims(mine, false); err != nil {
 		return "", err
 	}
 	others, err := d.Store.OtherClaims(repo.CommonDir, req.Session, files, now)
@@ -207,6 +245,17 @@ func (d *Daemon) claim(repo *gitctx.Repo, req api.Request, a api.ClaimArgs) (str
 	fmt.Fprintf(&b, "Claimed for %s: %s\n", claimTTL, strings.Join(files, ", "))
 	writeClaims(&b, others)
 	return b.String(), nil
+}
+
+func newClaims(repo *gitctx.Repo, req api.Request, files []string, summary string, now time.Time) []store.Claim {
+	claims := make([]store.Claim, len(files))
+	for i, f := range files {
+		claims[i] = store.Claim{
+			Repo: repo.CommonDir, Path: f, Session: req.Session, Author: repo.Author,
+			Editor: req.Editor, Branch: repo.Branch, Summary: summary, ExpiresAt: now.Add(claimTTL),
+		}
+	}
+	return claims
 }
 
 func writeClaims(b *strings.Builder, claims []store.Claim) {

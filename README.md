@@ -4,7 +4,7 @@ Shared, branch-aware memory for AI coding agents (Claude Code, Cursor, and other
 
 **Your agent knows what your teammates are about to merge, and why.** Before editing a file, an agent sees the decisions behind it and any unmerged teammate branches that change it, including the decisions on those branches. Everything is stored in the repository and shared by ordinary `git push`; there is no server.
 
-Status: early. macOS and Linux only. Needs Git 2.38 or newer.
+Status: early. macOS, Linux and Windows. Needs Git 2.38 or newer.
 
 ## How it works
 
@@ -24,25 +24,54 @@ editor --stdio/MCP--> ctx-mcp --unix socket--> ctx-daemon --> .ctx/decisions/*.j
 
 ## Install
 
-```bash
-go install ./cmd/...
-```
-
-Claude Code:
+Everyone installs the two programs, on macOS, Linux or Windows 10 and later:
 
 ```bash
-claude mcp add ctx -- "$(go env GOPATH)/bin/ctx-mcp"
+go install github.com/Khai189/ctx-daemon/cmd/...@latest
 ```
 
-Cursor (`.cursor/mcp.json`; use the full path to `ctx-mcp` if it is not on the editor's PATH):
+They go to `~/go/bin` (`%USERPROFILE%\go\bin` on Windows), which must be on the PATH that your editor sees.
+
+**Claude Code:** install the plugin. It sets up the tools and the hooks:
+
+```bash
+claude plugin marketplace add Khai189/ctx-daemon
+claude plugin install ctx@ctx-daemon
+```
+
+If you added the server with `claude mcp add` before, remove it, or every tool appears twice.
+
+**Cursor** (`.cursor/mcp.json`):
 
 ```json
 {"mcpServers": {"ctx": {"command": "ctx-mcp", "args": ["-dir", "${workspaceFolder}"]}}}
 ```
 
-Then add to `CLAUDE.md` or your Cursor rules:
+Then add this to `CLAUDE.md` or your Cursor rules. With the Claude Code plugin, only the second sentence is needed:
 
 > Before modifying files, call `get_file_context` and `claim_file_intent`. After an architectural choice or a rejected approach, call `record_decision` and commit the file it creates with your change.
+
+## Claude Code hooks
+
+- **When Claude opens a file**, it is told about the decisions, unmerged work and other sessions that concern it. This happens on `Read` because text from a hook reaches Claude together with the tool's result: on `Edit`, that is after the edit.
+- **When Claude edits a file**, the file is claimed for 15 minutes, so other sessions on the machine are warned. News since the file was read is passed on too.
+- Each session is told once, and again when something changes or the conversation is compacted.
+- The hooks never block a tool. Problems go to `daemon.log`.
+- Files changed through shell commands do not trigger them.
+
+## Mixed teams
+
+People on different systems and versions can share one repository:
+
+| Difference | Handling |
+|---|---|
+| Path separators, letter case, accented names | Decisions store paths exactly as Git spells them |
+| Line endings | Decision files are read with either kind |
+| Branches such as `Fix` and `fix`, or `aux` | Kept apart, also where the file system cannot |
+| Older version reading newer decisions | Unknown fields are ignored; an incompatible format is reported, not misread |
+| Two versions on one machine | Incompatible versions run separate daemons, which do not see each other's edit claims |
+
+WSL and Windows count as two machines, so claims are not shared between them.
 
 ## Design notes
 
@@ -54,7 +83,7 @@ Then add to `CLAUDE.md` or your Cursor rules:
 
 **Decisions are input to other people's agents.** Review `.ctx/` changes in pull requests as you would code, and keep secrets out of them.
 
-The local index, socket and log are in the user cache directory (`~/Library/Caches/ctx-daemon` on macOS), or `$CTX_STATE_DIR` if set. They can be deleted while the daemon is stopped. The daemon's PID is in `v1/daemon.lock`; stop it with `kill` after installing a new version, and the next tool call starts the new one.
+The local index, socket and log are in the user cache directory (`~/Library/Caches/ctx-daemon`, `~/.cache/ctx-daemon` or `%LocalAppData%\ctx-daemon`), or `$CTX_STATE_DIR` if set. The daemon exits after an hour without requests and starts again when needed. To use a new version sooner, stop the process whose ID is in `daemon.lock`.
 
 ## Incoming work
 
@@ -75,8 +104,7 @@ Limits:
 
 ## Roadmap
 
-1. Editor hooks that supply this context before each edit, so it does not depend on the agent remembering to call a tool.
+1. Benchmark: do the decisions change what agents do?
 2. Pull request check for open branches that make decisions about the same files.
 3. `ctx` command: `status`, `log`, `doctor`.
 4. Flag decisions whose files have been renamed, deleted or heavily changed.
-5. Windows support.

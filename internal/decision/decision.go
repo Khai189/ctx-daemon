@@ -20,7 +20,13 @@ import (
 // Dir is relative to the repository root.
 const Dir = ".ctx/decisions"
 
+// format is the version of the file format. Teammates run different releases on
+// the same files, so: adding optional fields does not change it, because readers
+// ignore fields they do not know; changing the meaning of a field does.
+const format = 1
+
 type Decision struct {
+	Format               int       `json:"format,omitempty"` // absent means 1
 	ID                   string    `json:"id"`
 	Title                string    `json:"title"`
 	Rationale            string    `json:"rationale"`
@@ -41,7 +47,7 @@ func Save(root string, d *Decision) error {
 	if err != nil {
 		return err
 	}
-	d.ID, d.CreatedAt = id.String(), time.Now().UTC().Truncate(time.Second)
+	d.Format, d.ID, d.CreatedAt = format, id.String(), time.Now().UTC().Truncate(time.Second)
 	data, err := json.MarshalIndent(d, "", "  ")
 	if err != nil {
 		return err
@@ -62,6 +68,9 @@ func Parse(name string, data []byte) (Decision, error) {
 	var d Decision
 	if err := json.Unmarshal(data, &d); err != nil {
 		return d, err
+	}
+	if d.Format > format {
+		return d, fmt.Errorf("written by a newer version of ctx-daemon; update to read it")
 	}
 	if d.ID+".json" != name {
 		return d, fmt.Errorf("id %q does not match the file name", d.ID)
